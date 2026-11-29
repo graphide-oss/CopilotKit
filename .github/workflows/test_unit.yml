@@ -273,7 +273,7 @@ jobs:
           if [ "$HAS_PROJECTS" = "true" ]; then
             launch workspace-tests bash -c '
               set -euo pipefail
-              npx nx run-many -t test --projects="$PROJECTS" --parallel=4 --exclude=@copilotkit/angular,@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+              npx nx run-many -t test --projects="$PROJECTS" --parallel=3 --exclude=@copilotkit/angular,@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
               if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/web-inspector,"* ]]; then
                 pnpm nx run @copilotkit/web-inspector:test:browser
               fi
