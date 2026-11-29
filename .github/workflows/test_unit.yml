@@ -23,16 +23,14 @@ on:
         default: "main"
         type: string
 env:
-  NODE_OPTIONS: "--max-old-space-size=4096"
+  NODE_OPTIONS: "--max-old-space-size=8192"
+  NX_DAEMON: "false"
   NX_VERBOSE_LOGGING: true
   NX_CI_EXECUTION_ID: ${{ github.head_ref }}-${{ github.sha }}-${{ github.run_attempt }}
   NX_CI_EXECUTION_ENV: "Unit Tests"
 
-# Least-privilege by default. Individual jobs/steps can widen when needed.
-# id-token: write is required for Depot OIDC auth (runs-on: depot-ubuntu-*).
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,7 +39,7 @@ concurrency:
 jobs:
   unit:
     name: "Node ${{ matrix.node-version }}, React ${{ matrix.react-version }}"
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -85,18 +83,10 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node-version }}
-          # Do NOT use cache: "pnpm" here — its key omits the Node.js version,
-          # so a better-sqlite3 binary compiled for one Node ABI (e.g. ABI 137
-          # from Node 24) would be served to a job running a different ABI
-          # (Node 20 = ABI 115, Node 22 = ABI 127), causing "Module did not
-          # self-register". We handle pnpm caching manually below with the
-          # node-version in the key.
-          # Fork-safety note: actions/cache is equally fork-safe — GitHub
-          # prevents fork PRs from writing to the base repo's cache at the platform level.
 
       - name: Get pnpm store directory
         id: pnpm-cache
-        run: echo "store-path=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+        run: echo "store-path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
 
       - name: Cache pnpm store (scoped to Node.js version)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -106,19 +96,25 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pnpm-store-${{ matrix.node-version }}-
 
+      - name: Cache Playwright browsers
+        if: matrix.node-version == '22.x'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
+
       - name: Install dependencies
         env:
+          MATRIX_REACT_VERSION: ${{ matrix.react-version }}
           REACT_VERSION: ${{ matrix.react }}
           REACT_DOM_VERSION: ${{ matrix.react-dom }}
           TYPES_REACT_VERSION: ${{ matrix.types-react }}
           TYPES_REACT_DOM_VERSION: ${{ matrix.types-react-dom }}
           TESTING_LIBRARY_REACT_VERSION: ${{ matrix.testing-library-react }}
-        # React 19 is the repo default and installs against the committed
-        # lockfile. Other matrix legs (React 18) override the root
-        # pnpm.overrides so every package resolves to that React, then install
-        # unfrozen to let the lockfile float for the overridden versions.
         run: |
-          if [ "${{ matrix.react-version }}" != "19" ]; then
+          if [ "$MATRIX_REACT_VERSION" != "19" ]; then
             node -e "
               const fs = require('fs');
               const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
@@ -138,13 +134,9 @@ jobs:
       - name: Verify installed React version matches matrix
         env:
           EXPECTED_REACT_VERSION: ${{ matrix.react }}
-        # Resolve from packages/react-core (which has react as a peerDep and
-        # therefore a node_modules/react symlink). The repo root doesn't
-        # declare react as a direct dep, so require('react') fails there.
         working-directory: packages/react-core
         run: |
           INSTALLED=$(node -e "console.log(require('react/package.json').version)")
-          # matrix.react is an exact version ("18.3.1" etc.) — exact match is correct.
           if [ "$INSTALLED" != "$EXPECTED_REACT_VERSION" ]; then
             echo "::error::Expected React $EXPECTED_REACT_VERSION but got $INSTALLED"
             exit 1
@@ -152,33 +144,32 @@ jobs:
           echo "React $INSTALLED installed as expected."
 
       - name: Configure Nx Cloud environment
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          NODE_VER: ${{ matrix.node-version }}
+          REACT_VER: ${{ matrix.react-version }}
         run: |
-          echo "NX_CI_EXECUTION_ID=${{ github.run_id }}-${{ github.run_attempt }}-unit-v1-${{ matrix.node-version }}-react${{ matrix.react-version }}" >> $GITHUB_ENV
-          echo "NX_CLOUD_NO_TIMEOUTS=true" >> $GITHUB_ENV
-          echo "NX_CLOUD_DISTRIBUTED_EXECUTION=false" >> $GITHUB_ENV
-          echo "NX_NO_CLOUD=true" >> $GITHUB_ENV
-          echo "NX_TUI=false" >> $GITHUB_ENV
+          echo "NX_CI_EXECUTION_ID=${RUN_ID}-${RUN_ATTEMPT}-unit-v1-${NODE_VER}-react${REACT_VER}" >> "$GITHUB_ENV"
+          echo "NX_CLOUD_NO_TIMEOUTS=true" >> "$GITHUB_ENV"
+          echo "NX_CLOUD_DISTRIBUTED_EXECUTION=false" >> "$GITHUB_ENV"
+          echo "NX_NO_CLOUD=true" >> "$GITHUB_ENV"
+          echo "NX_TUI=false" >> "$GITHUB_ENV"
 
       - name: Determine affected range
-        # Pass GitHub context through env (not inline ${{ }} in the script) to
-        # avoid template-injection — base_ref is attacker-influenceable.
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            # Diff against the merge-base with the (current tip of the) base
-            # branch so advances on main don't drag unrelated packages in.
             git fetch --no-tags origin "$BASE_REF"
             BASE=$(git merge-base FETCH_HEAD HEAD)
           elif [ "$EVENT_NAME" = "push" ]; then
-            # BEFORE_SHA (github.event.before) is the previous tip of this branch.
             BASE="$BEFORE_SHA"
             if [ -z "$BASE" ] \
                || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
                || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-              # First push / force-push / unknown parent → previous commit.
               BASE=$(git rev-parse HEAD~1 2>/dev/null || git rev-parse HEAD)
             fi
           fi
@@ -191,29 +182,17 @@ jobs:
 
       - name: Select test projects
         id: select
-        # PR/push → only packages affected since the base. workflow_dispatch
-        # (manual / nightly-style full run) → every package with tests.
-        # `--projects` scopes to packages/** in `nx show projects` (it does NOT
-        # in the `nx affected` run form, which also pulls in downstream
-        # examples/storybook — hence the show-projects → run-many split).
         env:
           EVENT_NAME: ${{ github.event_name }}
-          # The workflow sets NX_VERBOSE_LOGGING=true, which makes `nx show
-          # projects` print "[isolated-plugin] spawned worker…" to stdout and
-          # corrupt the --json payload we parse below. Force it off here.
           NX_VERBOSE_LOGGING: "false"
         run: |
-          # Editing this workflow can't surface as an "affected" nx package, so
-          # `nx affected` would select nothing and the build/test path would go
-          # unexercised on the very PR that changes it. Force a full run when
-          # this file itself changed in the range, same as a manual dispatch.
           FULL=false
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             FULL=true
           elif git diff --name-only "$NX_BASE" "$NX_HEAD" \
                | grep -qx '.github/workflows/test_unit.yml'; then
             FULL=true
-            echo "test_unit.yml changed in range → running ALL packages."
+            echo "test_unit.yml changed in range -> running ALL packages."
           fi
           if [ "$FULL" = "true" ]; then
             PROJECTS=$(npx nx show projects --projects='packages/**' --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet -t test --json)
@@ -227,77 +206,72 @@ jobs:
 
       - name: Build and test affected packages
         if: steps.select.outputs.has == 'true'
-        # run-many builds each selected package's upstream deps via `^build`,
-        # so unchanged dependencies are still compiled when something needs them.
-        #
-        # `--parallel=2` overrides the repo-wide `"parallel": 14` in nx.json.
-        # That default suits a developer machine; this runner is
-        # depot-ubuntu-24.04-4, which has 4 vCPUs. Worse, the two numbers
-        # multiply: nx runs N packages at once and each one's vitest spawns its
-        # own worker pool, uncapped in most packages, so 14 tasks put roughly
-        # 14x the runner's CPU count of test threads in flight.
-        #
-        # That starvation is what made wall-clock assertions fail on one matrix
-        # leg while its siblings passed. Measured on a 32 MiB decompression
-        # test with a 5s budget: 214ms idle, 2472ms under 7.8x oversubscription
-        # — an 11.5x slowdown, and CI oversubscribes harder than that.
-        #
-        # 2 concurrent tasks x an uncapped vitest pool is about 2x the vCPU
-        # count, which is a normal ratio for work that mixes CPU and I/O. The
-        # job runs in 3-8 minutes against a 25-minute timeout, so there is room
-        # to trade a little throughput for determinism. Other workflows here
-        # already pass `--parallel=1` for the same reason.
         env:
           PROJECTS: ${{ steps.select.outputs.projects }}
-        run: npx nx run-many -t build,test --projects="$PROJECTS" --parallel=2 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+        run: npx nx run-many -t build,test --projects="$PROJECTS" --parallel=10 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
 
       - name: No affected packages
         if: steps.select.outputs.has != 'true'
-        run: echo "No package code affected since the base — skipping build & test."
+        run: echo "No package code affected since the base - skipping build & test."
 
-      - name: Run release script tests
-        run: npx vitest run --config scripts/release/vitest.config.mts
-
-      # A scope may not pin another scope's package at one exact version: the
-      # two release separately, so the pin freezes at whatever shipped last and
-      # a consumer on a newer version resolves two copies (OSS-1107). Static, so
-      # it runs on every push rather than only at release time.
-      - name: Verify cross-scope dependency ranges
-        run: pnpm run verify:cross-scope-pins
-
-      - name: Verify packed Channels umbrella contract
-        if: matrix.node-version == '20.x'
-        run: pnpm run verify:channels-umbrella
-
-      # No --with-deps: it shells out to apt, which on the runners cannot always
-      # reach azure.archive.ubuntu.com and retries for many minutes — long enough to
-      # burn this job's whole timeout before a test runs. Chromium's system libraries
-      # are already present on the Ubuntu runner image, so downloading the browser is
-      # all this step needs.
-      - name: Install Chromium for packed Angular browser smoke
+      - name: Install Chromium for browser tests
         if: matrix.node-version == '22.x'
-        run: pnpm --dir showcase/scripts exec playwright install chromium
+        env:
+          MATRIX_REACT_VERSION: ${{ matrix.react-version }}
+          PROJECTS: ${{ steps.select.outputs.projects }}
+        run: |
+          pnpm --dir showcase/scripts exec playwright install chromium
+          if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/react-core,"* ]]; then
+            pnpm --dir packages/react-core exec playwright install chromium
+          fi
 
-      - name: Install Chromium for Open Generative UI regression
-        if: ${{ matrix.node-version == '22.x' && matrix.react-version == '19' && contains(steps.select.outputs.projects, '@copilotkit/react-core') }}
-        run: pnpm --dir packages/react-core exec playwright install chromium
+      - name: Run release, contract, and browser verifications in parallel
+        env:
+          MATRIX_NODE_VERSION: ${{ matrix.node-version }}
+          MATRIX_REACT_VERSION: ${{ matrix.react-version }}
+          PROJECTS: ${{ steps.select.outputs.projects }}
+        run: |
+          set -euo pipefail
+          LOGDIR="$RUNNER_TEMP/verify-logs"
+          mkdir -p "$LOGDIR"
+          PIDS=()
+          NAMES=()
 
-      - name: Run Open Generative UI browser tests
-        if: ${{ matrix.node-version == '22.x' && matrix.react-version == '19' && contains(steps.select.outputs.projects, '@copilotkit/react-core') }}
-        run: pnpm nx run @copilotkit/react-core:test:browser
+          launch() {
+            local name="$1"
+            shift
+            NAMES+=("$name")
+            "$@" > "$LOGDIR/$name.log" 2>&1 &
+            PIDS+=($!)
+          }
 
-      - name: Run chat scroll browser tests
-        if: ${{ matrix.node-version == '22.x' && matrix.react-version == '19' && contains(steps.select.outputs.projects, '@copilotkit/react-core') }}
-        run: pnpm nx run @copilotkit/react-core:test:browser-scroll
+          launch release-script-tests npx vitest run --config scripts/release/vitest.config.mts
+          launch cross-scope-pins pnpm run verify:cross-scope-pins
 
-      - name: Run Web Inspector browser tests
-        if: ${{ matrix.node-version == '22.x' && matrix.react-version == '19' && contains(steps.select.outputs.projects, '@copilotkit/web-inspector') }}
-        run: pnpm nx run @copilotkit/web-inspector:test:browser
+          if [ "$MATRIX_NODE_VERSION" = "20.x" ]; then
+            launch channels-umbrella pnpm run verify:channels-umbrella
+            launch runtime-package pnpm run verify:runtime-package
+          fi
 
-      - name: Verify packed Angular consumer matrix
-        if: matrix.node-version == '22.x'
-        run: pnpm run verify:angular-package
+          if [ "$MATRIX_NODE_VERSION" = "22.x" ]; then
+            launch angular-package pnpm run verify:angular-package
+            if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/react-core,"* ]]; then
+              launch react-core-browser pnpm nx run @copilotkit/react-core:test:browser
+              launch react-core-browser-scroll pnpm nx run @copilotkit/react-core:test:browser-scroll
+            fi
+            if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/web-inspector,"* ]]; then
+              launch web-inspector-browser pnpm nx run @copilotkit/web-inspector:test:browser
+            fi
+          fi
 
-      - name: Verify packed Runtime managed Channels contract
-        if: matrix.node-version == '20.x'
-        run: pnpm run verify:runtime-package
+          FAILED=0
+          for i in "${!PIDS[@]}"; do
+            if wait "${PIDS[$i]}"; then
+              echo "=== PASS: ${NAMES[$i]} ==="
+            else
+              echo "=== FAIL: ${NAMES[$i]} ==="
+              FAILED=1
+            fi
+            cat "$LOGDIR/${NAMES[$i]}.log"
+          done
+          exit "$FAILED"

@@ -24,14 +24,14 @@ env:
   NX_DAEMON: "false"
   NX_NO_CLOUD: "true"
   NX_TUI: "false"
-  NODE_OPTIONS: "--max-old-space-size=4096"
+  NODE_OPTIONS: "--max-old-space-size=8192"
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
   DOTNET_NOLOGO: "1"
 
 jobs:
   scope:
     name: Runtime change scope
-    runs-on: ubuntu-26.04
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 5
     outputs:
       required: ${{ steps.scope.outputs.required }}
@@ -56,7 +56,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.required == 'true'
     name: IntelligenceRunner / ${{ matrix.language }}
-    runs-on: ubuntu-26.04
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -78,6 +78,18 @@ jobs:
         with:
           node-version: "22.x"
 
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        run: echo "store-path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pnpm store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.pnpm-cache.outputs.store-path }}
+          key: ${{ runner.os }}-pnpm-store-node22-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-node22-
+
       - name: Setup Python
         if: matrix.language == 'python'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -90,6 +102,15 @@ jobs:
         with:
           version: "0.9.7"
           enable-cache: false
+
+      - name: Cache uv packages
+        if: matrix.language == 'python'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: ${{ runner.os }}-uv-py311-${{ hashFiles('packages/runtime-python/uv.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-uv-py311-
 
       - name: Setup Go
         if: matrix.language == 'go'
@@ -105,112 +126,207 @@ jobs:
           ruby-version: "3.3"
           bundler: "2.4.22"
 
+      - name: Get Ruby gem directory
+        if: startsWith(matrix.language, 'ruby-')
+        id: ruby-cache
+        run: echo "gem-home=$(gem env home)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Ruby gems
+        if: startsWith(matrix.language, 'ruby-')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.ruby-cache.outputs.gem-home }}
+          key: ${{ runner.os }}-ruby33-${{ matrix.language }}-${{ hashFiles('packages/runtime-ruby/Gemfile', 'packages/runtime-ruby/examples/rails/Gemfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ruby33-${{ matrix.language }}-
+
       - name: Setup .NET
         if: matrix.language == 'dotnet'
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "8.0.x"
 
-      - name: Install workspace dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Cache NuGet packages
+        if: matrix.language == 'dotnet'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('packages/runtime-dotnet/**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Install workspace and language dependencies
+        env:
+          LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile &
+          PID_PNPM=$!
+          PID_LANG=""
+          case "$LANGUAGE" in
+            python)
+              uv sync --project packages/runtime-python --locked --python 3.11 &
+              PID_LANG=$!
+              ;;
+            ruby-rack)
+              bundle install --gemfile packages/runtime-ruby/Gemfile --jobs 8 &
+              PID_LANG=$!
+              ;;
+            ruby-rails)
+              BUNDLE_FROZEN=true bundle install --gemfile packages/runtime-ruby/examples/rails/Gemfile --jobs 8 &
+              PID_LANG=$!
+              ;;
+            dotnet)
+              (dotnet restore "$PWD/packages/runtime-dotnet/driver/Runtime.Driver.csproj" && \
+               dotnet restore "$PWD/packages/runtime-dotnet/tests/Runtime.Tests.csproj") &
+              PID_LANG=$!
+              ;;
+          esac
+          wait "$PID_PNPM"
+          if [ -n "$PID_LANG" ]; then
+            wait "$PID_LANG"
+          fi
 
       - name: Build public runtime, frontend client, and dependencies
         # Every language exercises the built public frontend client. The TypeScript
         # driver also imports public runtime exports, never a source shim.
-        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=1
+        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=8
 
-      - name: Validate shared harness
-        run: pnpm nx run-many -t test,lint -p runtime-conformance
-
-      - name: Validate TypeScript library
-        if: matrix.language == 'typescript'
-        run: pnpm nx run-many -t test,check-types,check-dts -p @copilotkit/runtime
-
-      - name: TypeScript shared conformance
-        if: matrix.language == 'typescript'
+      - name: Run shared harness, library validation, and parallel conformance suite
+        env:
+          LANGUAGE: ${{ matrix.language }}
+          CONFORMANCE_CONCURRENCY: "8"
         run: |
-          pnpm nx run runtime-conformance:conformance -- -- node tools/runtime-conformance/typescript-driver.mjs
-          touch "$RUNNER_TEMP/conformance-suite-ran"
+          set -euo pipefail
 
-      - name: Install Python dependencies
-        if: matrix.language == 'python'
-        run: uv sync --project packages/runtime-python --locked --python 3.11
+          run_conformance_parallel() {
+            local cwd="$1"
+            local cmd_json="$2"
+            CONFORMANCE_CWD="$cwd" CONFORMANCE_CMD="$cmd_json" node --input-type=module -e '
+              import { spawn } from "node:child_process";
+              import { cases } from "./tools/runtime-conformance/cases.mjs";
+              const cwd = process.env.CONFORMANCE_CWD || ".";
+              const cmd = JSON.parse(process.env.CONFORMANCE_CMD);
+              const concurrency = Number(process.env.CONFORMANCE_CONCURRENCY || "8");
+              const ids = cases.map((c) => c.id);
+              let idx = 0, failed = 0, passed = 0;
+              async function worker() {
+                while (idx < ids.length) {
+                  const id = ids[idx++];
+                  const args = ["tools/runtime-conformance/run.mjs", "--filter", id];
+                  if (cwd !== ".") args.push("--cwd", cwd);
+                  args.push("--", ...cmd);
+                  const code = await new Promise((resolve) => {
+                    const p = spawn(process.execPath, args, { stdio: "inherit" });
+                    p.on("close", resolve);
+                  });
+                  if (code === 0) passed++;
+                  else { failed++; process.stderr.write(`FAILED case: ${id} (exit ${code})\n`); }
+                }
+              }
+              await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, worker));
+              console.log(`Conformance summary: ${passed}/${ids.length} passed, ${failed} failed`);
+              if (failed > 0 || passed !== ids.length) process.exit(1);
+            '
+            touch "$RUNNER_TEMP/conformance-suite-ran"
+          }
 
-      - name: Validate Python library
-        if: matrix.language == 'python'
-        run: pnpm nx run-many -t test,lint,typecheck,build -p runtime-python
+          # Shared harness runs in parallel with language-specific validation/conformance.
+          pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
+          PID_HARNESS=$!
 
-      - name: Python shared conformance
-        if: matrix.language == 'python'
-        run: |
-          pnpm nx run runtime-conformance:conformance -- -- packages/runtime-python/.venv/bin/python packages/runtime-python/examples/conformance.py
-          touch "$RUNNER_TEMP/conformance-suite-ran"
-
-      - name: Install Go dependencies
-        if: matrix.language == 'go'
-        run: pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" mod download
-
-      - name: Validate Go library
-        if: matrix.language == 'go'
-        run: pnpm nx run-many -t test,lint,build -p runtime-go
-
-      - name: Build Go driver
-        if: matrix.language == 'go'
-        run: pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
-
-      - name: Go shared conformance
-        if: matrix.language == 'go'
-        # Run the binary directly so shutdown cannot leave a go-run child behind.
-        run: |
-          pnpm nx run runtime-conformance:conformance -- -- "$RUNNER_TEMP/runtime-go-conformance"
-          touch "$RUNNER_TEMP/conformance-suite-ran"
-
-      - name: Install Ruby dependencies
-        if: matrix.language == 'ruby-rack'
-        run: bundle install --gemfile packages/runtime-ruby/Gemfile
-
-      - name: Install Rails dependencies
-        if: matrix.language == 'ruby-rails'
-        run: |
-          # The checked-in Rails lock lists x86_64-linux and a nokogiri with a
-          # precompiled Ruby 3.3 build, so nokogiri no longer compiles from
-          # source. Smaller native gems such as psych, date, and bigdecimal
-          # still do. Frozen mode fails the step instead of re-resolving if
-          # the lock goes stale.
-          BUNDLE_FROZEN=true bundle install --gemfile packages/runtime-ruby/examples/rails/Gemfile
-
-      - name: Validate Ruby library
-        if: matrix.language == 'ruby-rack'
-        run: BUNDLE_GEMFILE="$PWD/packages/runtime-ruby/Gemfile" bundle exec pnpm nx run-many -t test,lint,build -p runtime-ruby
-
-      - name: Ruby Rack shared conformance
-        if: matrix.language == 'ruby-rack'
-        run: |
-          pnpm nx run runtime-ruby:test-rack
-          touch "$RUNNER_TEMP/conformance-suite-ran"
-
-      - name: Real Rails shared conformance
-        if: matrix.language == 'ruby-rails'
-        run: |
-          pnpm nx run runtime-ruby:test-rails
-          touch "$RUNNER_TEMP/conformance-suite-ran"
-
-      - name: Restore .NET dependencies
-        if: matrix.language == 'dotnet'
-        run: |
-          pnpm nx exec --projects=runtime-dotnet -- dotnet restore "$PWD/packages/runtime-dotnet/driver/Runtime.Driver.csproj"
-          pnpm nx exec --projects=runtime-dotnet -- dotnet restore "$PWD/packages/runtime-dotnet/tests/Runtime.Tests.csproj"
-
-      - name: Validate .NET library
-        if: matrix.language == 'dotnet'
-        # These targets share MSBuild output paths, so do not run them concurrently.
-        run: pnpm nx run-many -t test,lint,check-types,build,pack -p runtime-dotnet --parallel=1
-
-      - name: .NET shared conformance
-        if: matrix.language == 'dotnet'
-        run: |
-          pnpm nx run runtime-conformance:conformance -- -- dotnet packages/runtime-dotnet/driver/bin/Release/net8.0/Runtime.Driver.dll
-          touch "$RUNNER_TEMP/conformance-suite-ran"
+          case "$LANGUAGE" in
+            typescript)
+              pnpm nx run-many -t test,check-types,check-dts -p @copilotkit/runtime --parallel=4 > "$RUNNER_TEMP/ts-lib.log" 2>&1 &
+              PID_LIB=$!
+              run_conformance_parallel "." '["node","tools/runtime-conformance/typescript-driver.mjs"]' &
+              PID_CONF=$!
+              RC=0
+              wait "$PID_HARNESS" || RC=1
+              echo "=== Shared harness log ==="
+              cat "$RUNNER_TEMP/harness.log"
+              wait "$PID_LIB" || RC=1
+              echo "=== TypeScript library validation log ==="
+              cat "$RUNNER_TEMP/ts-lib.log"
+              wait "$PID_CONF" || RC=1
+              exit "$RC"
+              ;;
+            python)
+              pnpm nx run-many -t test,lint,typecheck,build -p runtime-python --parallel=4 > "$RUNNER_TEMP/py-lib.log" 2>&1 &
+              PID_LIB=$!
+              run_conformance_parallel "." '["packages/runtime-python/.venv/bin/python","packages/runtime-python/examples/conformance.py"]' &
+              PID_CONF=$!
+              RC=0
+              wait "$PID_HARNESS" || RC=1
+              echo "=== Shared harness log ==="
+              cat "$RUNNER_TEMP/harness.log"
+              wait "$PID_LIB" || RC=1
+              echo "=== Python library validation log ==="
+              cat "$RUNNER_TEMP/py-lib.log"
+              wait "$PID_CONF" || RC=1
+              exit "$RC"
+              ;;
+            go)
+              pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" mod download
+              pnpm nx run-many -t test,lint,build -p runtime-go --parallel=4 > "$RUNNER_TEMP/go-lib.log" 2>&1 &
+              PID_LIB=$!
+              (
+                pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
+                run_conformance_parallel "." "[\"$RUNNER_TEMP/runtime-go-conformance\"]"
+              ) &
+              PID_CONF=$!
+              RC=0
+              wait "$PID_HARNESS" || RC=1
+              echo "=== Shared harness log ==="
+              cat "$RUNNER_TEMP/harness.log"
+              wait "$PID_LIB" || RC=1
+              echo "=== Go library validation log ==="
+              cat "$RUNNER_TEMP/go-lib.log"
+              wait "$PID_CONF" || RC=1
+              exit "$RC"
+              ;;
+            ruby-rack)
+              BUNDLE_GEMFILE="$PWD/packages/runtime-ruby/Gemfile" bundle exec pnpm nx run-many -t test,lint,build -p runtime-ruby --parallel=4 > "$RUNNER_TEMP/ruby-lib.log" 2>&1 &
+              PID_LIB=$!
+              run_conformance_parallel "packages/runtime-ruby" '["bundle","exec","ruby","examples/conformance.rb"]' &
+              PID_CONF=$!
+              RC=0
+              wait "$PID_HARNESS" || RC=1
+              echo "=== Shared harness log ==="
+              cat "$RUNNER_TEMP/harness.log"
+              wait "$PID_LIB" || RC=1
+              echo "=== Ruby library validation log ==="
+              cat "$RUNNER_TEMP/ruby-lib.log"
+              wait "$PID_CONF" || RC=1
+              exit "$RC"
+              ;;
+            ruby-rails)
+              run_conformance_parallel "packages/runtime-ruby/examples/rails" '["bundle","exec","ruby","../rails_conformance.rb"]' &
+              PID_CONF=$!
+              RC=0
+              wait "$PID_HARNESS" || RC=1
+              echo "=== Shared harness log ==="
+              cat "$RUNNER_TEMP/harness.log"
+              wait "$PID_CONF" || RC=1
+              exit "$RC"
+              ;;
+            dotnet)
+              # These targets share MSBuild output paths, so keep --parallel=1 for runtime-dotnet.
+              pnpm nx run-many -t test,lint,check-types,build,pack -p runtime-dotnet --parallel=1
+              run_conformance_parallel "." '["dotnet","packages/runtime-dotnet/driver/bin/Release/net8.0/Runtime.Driver.dll"]' &
+              PID_CONF=$!
+              RC=0
+              wait "$PID_HARNESS" || RC=1
+              echo "=== Shared harness log ==="
+              cat "$RUNNER_TEMP/harness.log"
+              wait "$PID_CONF" || RC=1
+              exit "$RC"
+              ;;
+            *)
+              echo "::error::Unknown language leg '$LANGUAGE'"
+              exit 1
+              ;;
+          esac
 
       - name: Require a shared conformance suite
         # Each shared conformance step above writes this marker. A matrix value
@@ -228,7 +344,7 @@ jobs:
     name: Intelligence runtime conformance
     if: always()
     needs: [scope, conformance]
-    runs-on: ubuntu-26.04
+    runs-on: graphide-linux-x64-16
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
