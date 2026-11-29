@@ -220,7 +220,7 @@ jobs:
         if: matrix.node-version != '22.x' && steps.select.outputs.has == 'true'
         env:
           PROJECTS: ${{ steps.select.outputs.projects }}
-        run: npx nx run-many -t test --projects="$PROJECTS" --parallel=10 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+        run: npx nx run-many -t test --projects="$PROJECTS" --parallel=4 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
 
       - name: No affected packages
         if: steps.select.outputs.has != 'true'
@@ -273,7 +273,7 @@ jobs:
           if [ "$HAS_PROJECTS" = "true" ]; then
             launch workspace-tests bash -c '
               set -euo pipefail
-              npx nx run-many -t test --projects="$PROJECTS" --parallel=10 --exclude=@copilotkit/angular,@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+              npx nx run-many -t test --projects="$PROJECTS" --parallel=4 --exclude=@copilotkit/angular,@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
               if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/web-inspector,"* ]]; then
                 pnpm nx run @copilotkit/web-inspector:test:browser
               fi

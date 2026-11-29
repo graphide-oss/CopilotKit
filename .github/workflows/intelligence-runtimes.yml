@@ -241,9 +241,9 @@ jobs:
               PID_LIB=$!
               RC=0
               wait "$PID_HARNESS" || RC=1
+              wait "$PID_LIB" || RC=1
               echo "=== Shared harness log ==="
               cat "$RUNNER_TEMP/harness.log"
-              wait "$PID_LIB" || RC=1
               echo "=== TypeScript library validation log ==="
               cat "$RUNNER_TEMP/ts-lib.log"
               if [ "$RC" -ne 0 ]; then exit "$RC"; fi
@@ -254,16 +254,18 @@ jobs:
               PID_HARNESS=$!
               pnpm nx run-many -t test,lint,typecheck,build -p runtime-python --parallel=4 > "$RUNNER_TEMP/py-lib.log" 2>&1 &
               PID_LIB=$!
-              run_conformance_parallel "." '["packages/runtime-python/.venv/bin/python","packages/runtime-python/examples/conformance.py"]' &
+              run_conformance_parallel "." '["packages/runtime-python/.venv/bin/python","packages/runtime-python/examples/conformance.py"]' > "$RUNNER_TEMP/py-conf.log" 2>&1 &
               PID_CONF=$!
               RC=0
               wait "$PID_HARNESS" || RC=1
+              wait "$PID_LIB" || RC=1
+              wait "$PID_CONF" || RC=1
               echo "=== Shared harness log ==="
               cat "$RUNNER_TEMP/harness.log"
-              wait "$PID_LIB" || RC=1
               echo "=== Python library validation log ==="
               cat "$RUNNER_TEMP/py-lib.log"
-              wait "$PID_CONF" || RC=1
+              echo "=== Python conformance log ==="
+              cat "$RUNNER_TEMP/py-conf.log"
               exit "$RC"
               ;;
             go)
@@ -275,16 +277,18 @@ jobs:
               (
                 pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
                 run_conformance_parallel "." "[\"$RUNNER_TEMP/runtime-go-conformance\"]"
-              ) &
+              ) > "$RUNNER_TEMP/go-conf.log" 2>&1 &
               PID_CONF=$!
               RC=0
               wait "$PID_HARNESS" || RC=1
+              wait "$PID_LIB" || RC=1
+              wait "$PID_CONF" || RC=1
               echo "=== Shared harness log ==="
               cat "$RUNNER_TEMP/harness.log"
-              wait "$PID_LIB" || RC=1
               echo "=== Go library validation log ==="
               cat "$RUNNER_TEMP/go-lib.log"
-              wait "$PID_CONF" || RC=1
+              echo "=== Go conformance log ==="
+              cat "$RUNNER_TEMP/go-conf.log"
               exit "$RC"
               ;;
             ruby-rack)
@@ -292,28 +296,32 @@ jobs:
               PID_HARNESS=$!
               BUNDLE_GEMFILE="$PWD/packages/runtime-ruby/Gemfile" bundle exec pnpm nx run-many -t test,lint,build -p runtime-ruby --parallel=4 > "$RUNNER_TEMP/ruby-lib.log" 2>&1 &
               PID_LIB=$!
-              run_conformance_parallel "packages/runtime-ruby" '["bundle","exec","ruby","examples/conformance.rb"]' &
+              run_conformance_parallel "packages/runtime-ruby" '["bundle","exec","ruby","examples/conformance.rb"]' > "$RUNNER_TEMP/ruby-conf.log" 2>&1 &
               PID_CONF=$!
               RC=0
               wait "$PID_HARNESS" || RC=1
+              wait "$PID_LIB" || RC=1
+              wait "$PID_CONF" || RC=1
               echo "=== Shared harness log ==="
               cat "$RUNNER_TEMP/harness.log"
-              wait "$PID_LIB" || RC=1
               echo "=== Ruby library validation log ==="
               cat "$RUNNER_TEMP/ruby-lib.log"
-              wait "$PID_CONF" || RC=1
+              echo "=== Ruby Rack conformance log ==="
+              cat "$RUNNER_TEMP/ruby-conf.log"
               exit "$RC"
               ;;
             ruby-rails)
               pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
               PID_HARNESS=$!
-              run_conformance_parallel "packages/runtime-ruby/examples/rails" '["bundle","exec","ruby","../rails_conformance.rb"]' &
+              run_conformance_parallel "packages/runtime-ruby/examples/rails" '["bundle","exec","ruby","../rails_conformance.rb"]' > "$RUNNER_TEMP/rails-conf.log" 2>&1 &
               PID_CONF=$!
               RC=0
               wait "$PID_HARNESS" || RC=1
+              wait "$PID_CONF" || RC=1
               echo "=== Shared harness log ==="
               cat "$RUNNER_TEMP/harness.log"
-              wait "$PID_CONF" || RC=1
+              echo "=== Rails conformance log ==="
+              cat "$RUNNER_TEMP/rails-conf.log"
               exit "$RC"
               ;;
             dotnet)
@@ -323,13 +331,15 @@ jobs:
                 pnpm nx run-many -t test,lint -p runtime-conformance
               ) > "$RUNNER_TEMP/js-and-harness.log" 2>&1 &
               PID_JS=$!
-              pnpm nx run-many -t test,lint,check-types,build,pack -p runtime-dotnet --parallel=1 &
+              pnpm nx run-many -t test,lint,check-types,build,pack -p runtime-dotnet --parallel=1 > "$RUNNER_TEMP/dotnet-lib.log" 2>&1 &
               PID_DOTNET=$!
               RC=0
               wait "$PID_JS" || RC=1
+              wait "$PID_DOTNET" || RC=1
               echo "=== JS build & shared harness log ==="
               cat "$RUNNER_TEMP/js-and-harness.log"
-              wait "$PID_DOTNET" || RC=1
+              echo "=== .NET library validation log ==="
+              cat "$RUNNER_TEMP/dotnet-lib.log"
               if [ "$RC" -ne 0 ]; then exit "$RC"; fi
               run_conformance_parallel "." '["dotnet","packages/runtime-dotnet/driver/bin/Release/net8.0/Runtime.Driver.dll"]'
               ;;
