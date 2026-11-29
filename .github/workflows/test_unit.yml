@@ -69,14 +69,9 @@ jobs:
         with:
           ref: ${{ github.event.inputs.branch || github.ref }}
           persist-credentials: false
-          # Full history so `nx affected` can diff HEAD against the PR base /
-          # the previous push, instead of rebuilding+retesting every package
-          # on every run. A shallow clone has no merge-base to diff against.
           fetch-depth: 0
 
       - name: Setup pnpm
-        # Omit `version:` so pnpm/action-setup inherits from the repo's
-        # `packageManager` field in package.json (via corepack).
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Use Node.js ${{ matrix.node-version }}
@@ -204,17 +199,7 @@ jobs:
           if [ -n "$LIST" ]; then echo "has=true" >> "$GITHUB_OUTPUT"; else echo "has=false" >> "$GITHUB_OUTPUT"; fi
           echo "Selected projects: ${LIST:-<none>}"
 
-      - name: Build and test affected packages
-        if: steps.select.outputs.has == 'true'
-        env:
-          PROJECTS: ${{ steps.select.outputs.projects }}
-        run: npx nx run-many -t build,test --projects="$PROJECTS" --parallel=10 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
-
-      - name: No affected packages
-        if: steps.select.outputs.has != 'true'
-        run: echo "No package code affected since the base - skipping build & test."
-
-      - name: Install Chromium for browser tests
+      - name: Install Chromium for packed Angular browser smoke
         if: matrix.node-version == '22.x'
         env:
           MATRIX_REACT_VERSION: ${{ matrix.react-version }}
@@ -225,14 +210,52 @@ jobs:
             pnpm --dir packages/react-core exec playwright install chromium
           fi
 
-      - name: Run release, contract, and browser verifications in parallel
+      - name: Build affected packages
+        if: steps.select.outputs.has == 'true'
         env:
-          MATRIX_NODE_VERSION: ${{ matrix.node-version }}
+          PROJECTS: ${{ steps.select.outputs.projects }}
+        run: npx nx run-many -t build --projects="$PROJECTS" --parallel=16 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+
+      - name: Test affected packages
+        if: matrix.node-version != '22.x' && steps.select.outputs.has == 'true'
+        env:
+          PROJECTS: ${{ steps.select.outputs.projects }}
+        run: npx nx run-many -t test --projects="$PROJECTS" --parallel=10 --exclude=@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+
+      - name: No affected packages
+        if: steps.select.outputs.has != 'true'
+        run: echo "No package code affected since the base - skipping build & test."
+
+      - name: Run release script tests and cross-scope pin check
+        if: matrix.node-version != '22.x'
+        run: |
+          set -euo pipefail
+          npx vitest run --config scripts/release/vitest.config.mts &
+          PID_REL=$!
+          pnpm run verify:cross-scope-pins &
+          PID_PINS=$!
+          RC=0
+          wait "$PID_REL" || RC=1
+          wait "$PID_PINS" || RC=1
+          exit "$RC"
+
+      - name: Verify packed Channels umbrella contract
+        if: matrix.node-version == '20.x'
+        run: pnpm run verify:channels-umbrella
+
+      - name: Verify packed Runtime managed Channels contract
+        if: matrix.node-version == '20.x'
+        run: pnpm run verify:runtime-package
+
+      - name: Verify packed Angular consumer matrix
+        if: matrix.node-version == '22.x'
+        env:
           MATRIX_REACT_VERSION: ${{ matrix.react-version }}
+          HAS_PROJECTS: ${{ steps.select.outputs.has }}
           PROJECTS: ${{ steps.select.outputs.projects }}
         run: |
           set -euo pipefail
-          LOGDIR="$RUNNER_TEMP/verify-logs"
+          LOGDIR="$RUNNER_TEMP/node22-logs"
           mkdir -p "$LOGDIR"
           PIDS=()
           NAMES=()
@@ -245,23 +268,27 @@ jobs:
             PIDS+=($!)
           }
 
-          launch release-script-tests npx vitest run --config scripts/release/vitest.config.mts
-          launch cross-scope-pins pnpm run verify:cross-scope-pins
-
-          if [ "$MATRIX_NODE_VERSION" = "20.x" ]; then
-            launch channels-umbrella pnpm run verify:channels-umbrella
-            launch runtime-package pnpm run verify:runtime-package
+          # verify:angular-package runs @copilotkit/angular:test itself, so exclude @copilotkit/angular
+          # from the parallel workspace test command to avoid concurrent writes to packages/angular.
+          if [ "$HAS_PROJECTS" = "true" ]; then
+            launch workspace-tests bash -c '
+              set -euo pipefail
+              npx nx run-many -t test --projects="$PROJECTS" --parallel=10 --exclude=@copilotkit/angular,@copilotkit/demo-agents,runtime-python,runtime-go,runtime-ruby,runtime-dotnet,intelligence-delivery-python-core,intelligence-langgraph-python,intelligence-adk-python,intelligence-agent-framework-dotnet
+              if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/web-inspector,"* ]]; then
+                pnpm nx run @copilotkit/web-inspector:test:browser
+              fi
+            '
+          elif [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/web-inspector,"* ]]; then
+            launch web-inspector-browser pnpm nx run @copilotkit/web-inspector:test:browser
           fi
 
-          if [ "$MATRIX_NODE_VERSION" = "22.x" ]; then
-            launch angular-package pnpm run verify:angular-package
-            if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/react-core,"* ]]; then
-              launch react-core-browser pnpm nx run @copilotkit/react-core:test:browser
-              launch react-core-browser-scroll pnpm nx run @copilotkit/react-core:test:browser-scroll
-            fi
-            if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/web-inspector,"* ]]; then
-              launch web-inspector-browser pnpm nx run @copilotkit/web-inspector:test:browser
-            fi
+          launch release-script-tests npx vitest run --config scripts/release/vitest.config.mts
+          launch cross-scope-pins pnpm run verify:cross-scope-pins
+          launch angular-package pnpm run verify:angular-package
+
+          if [ "$MATRIX_REACT_VERSION" = "19" ] && [[ ",$PROJECTS," == *",@copilotkit/react-core,"* ]]; then
+            launch react-core-browser pnpm nx run @copilotkit/react-core:test:browser
+            launch react-core-browser-scroll pnpm nx run @copilotkit/react-core:test:browser-scroll
           fi
 
           FAILED=0

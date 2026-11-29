@@ -286,7 +286,7 @@ jobs:
         run: npx nx run @copilotkit/runtime-client-gql:graphql-codegen
 
       - name: Run check-types
-        run: npx nx run-many -t check-types --parallel=10
+        run: npx nx run-many -t check-types --parallel=16
 
   commitlint:
     runs-on: graphide-linux-x64-16

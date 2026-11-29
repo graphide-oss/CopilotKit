@@ -56,7 +56,7 @@ jobs:
     needs: scope
     if: needs.scope.outputs.required == 'true'
     name: IntelligenceRunner / ${{ matrix.language }}
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-32
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -188,14 +188,14 @@ jobs:
           fi
 
       - name: Build public runtime, frontend client, and dependencies
-        # Every language exercises the built public frontend client. The TypeScript
-        # driver also imports public runtime exports, never a source shim.
-        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=8
+        # For dotnet, overlap JS workspace build with dotnet library validation/build below.
+        if: matrix.language != 'dotnet'
+        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=12
 
       - name: Run shared harness, library validation, and parallel conformance suite
         env:
           LANGUAGE: ${{ matrix.language }}
-          CONFORMANCE_CONCURRENCY: "8"
+          CONFORMANCE_CONCURRENCY: "16"
         run: |
           set -euo pipefail
 
@@ -207,7 +207,7 @@ jobs:
               import { cases } from "./tools/runtime-conformance/cases.mjs";
               const cwd = process.env.CONFORMANCE_CWD || ".";
               const cmd = JSON.parse(process.env.CONFORMANCE_CMD);
-              const concurrency = Number(process.env.CONFORMANCE_CONCURRENCY || "8");
+              const concurrency = Number(process.env.CONFORMANCE_CONCURRENCY || "16");
               const ids = cases.map((c) => c.id);
               let idx = 0, failed = 0, passed = 0;
               async function worker() {
@@ -231,16 +231,14 @@ jobs:
             touch "$RUNNER_TEMP/conformance-suite-ran"
           }
 
-          # Shared harness runs in parallel with language-specific validation/conformance.
-          pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
-          PID_HARNESS=$!
-
           case "$LANGUAGE" in
             typescript)
+              # Run shared harness and TypeScript library checks in parallel first so
+              # check-dts/build completes before conformance imports dist/.
+              pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
+              PID_HARNESS=$!
               pnpm nx run-many -t test,check-types,check-dts -p @copilotkit/runtime --parallel=4 > "$RUNNER_TEMP/ts-lib.log" 2>&1 &
               PID_LIB=$!
-              run_conformance_parallel "." '["node","tools/runtime-conformance/typescript-driver.mjs"]' &
-              PID_CONF=$!
               RC=0
               wait "$PID_HARNESS" || RC=1
               echo "=== Shared harness log ==="
@@ -248,10 +246,12 @@ jobs:
               wait "$PID_LIB" || RC=1
               echo "=== TypeScript library validation log ==="
               cat "$RUNNER_TEMP/ts-lib.log"
-              wait "$PID_CONF" || RC=1
-              exit "$RC"
+              if [ "$RC" -ne 0 ]; then exit "$RC"; fi
+              run_conformance_parallel "." '["node","tools/runtime-conformance/typescript-driver.mjs"]'
               ;;
             python)
+              pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
+              PID_HARNESS=$!
               pnpm nx run-many -t test,lint,typecheck,build -p runtime-python --parallel=4 > "$RUNNER_TEMP/py-lib.log" 2>&1 &
               PID_LIB=$!
               run_conformance_parallel "." '["packages/runtime-python/.venv/bin/python","packages/runtime-python/examples/conformance.py"]' &
@@ -268,6 +268,8 @@ jobs:
               ;;
             go)
               pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" mod download
+              pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
+              PID_HARNESS=$!
               pnpm nx run-many -t test,lint,build -p runtime-go --parallel=4 > "$RUNNER_TEMP/go-lib.log" 2>&1 &
               PID_LIB=$!
               (
@@ -286,6 +288,8 @@ jobs:
               exit "$RC"
               ;;
             ruby-rack)
+              pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
+              PID_HARNESS=$!
               BUNDLE_GEMFILE="$PWD/packages/runtime-ruby/Gemfile" bundle exec pnpm nx run-many -t test,lint,build -p runtime-ruby --parallel=4 > "$RUNNER_TEMP/ruby-lib.log" 2>&1 &
               PID_LIB=$!
               run_conformance_parallel "packages/runtime-ruby" '["bundle","exec","ruby","examples/conformance.rb"]' &
@@ -301,6 +305,8 @@ jobs:
               exit "$RC"
               ;;
             ruby-rails)
+              pnpm nx run-many -t test,lint -p runtime-conformance > "$RUNNER_TEMP/harness.log" 2>&1 &
+              PID_HARNESS=$!
               run_conformance_parallel "packages/runtime-ruby/examples/rails" '["bundle","exec","ruby","../rails_conformance.rb"]' &
               PID_CONF=$!
               RC=0
@@ -311,16 +317,21 @@ jobs:
               exit "$RC"
               ;;
             dotnet)
-              # These targets share MSBuild output paths, so keep --parallel=1 for runtime-dotnet.
-              pnpm nx run-many -t test,lint,check-types,build,pack -p runtime-dotnet --parallel=1
-              run_conformance_parallel "." '["dotnet","packages/runtime-dotnet/driver/bin/Release/net8.0/Runtime.Driver.dll"]' &
-              PID_CONF=$!
+              # Overlap JS workspace build + shared harness with serial MSBuild targets for runtime-dotnet.
+              (
+                pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=12
+                pnpm nx run-many -t test,lint -p runtime-conformance
+              ) > "$RUNNER_TEMP/js-and-harness.log" 2>&1 &
+              PID_JS=$!
+              pnpm nx run-many -t test,lint,check-types,build,pack -p runtime-dotnet --parallel=1 &
+              PID_DOTNET=$!
               RC=0
-              wait "$PID_HARNESS" || RC=1
-              echo "=== Shared harness log ==="
-              cat "$RUNNER_TEMP/harness.log"
-              wait "$PID_CONF" || RC=1
-              exit "$RC"
+              wait "$PID_JS" || RC=1
+              echo "=== JS build & shared harness log ==="
+              cat "$RUNNER_TEMP/js-and-harness.log"
+              wait "$PID_DOTNET" || RC=1
+              if [ "$RC" -ne 0 ]; then exit "$RC"; fi
+              run_conformance_parallel "." '["dotnet","packages/runtime-dotnet/driver/bin/Release/net8.0/Runtime.Driver.dll"]'
               ;;
             *)
               echo "::error::Unknown language leg '$LANGUAGE'"
@@ -329,9 +340,6 @@ jobs:
           esac
 
       - name: Require a shared conformance suite
-        # Each shared conformance step above writes this marker. A matrix value
-        # or step condition that selects none of them would otherwise pass the
-        # leg after only the shared setup, so fail the leg instead.
         env:
           LANGUAGE: ${{ matrix.language }}
         run: |
